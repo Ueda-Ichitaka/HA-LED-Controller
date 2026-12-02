@@ -41,3 +41,8 @@ fp-info-cache
 
 # Local project settings
 *.kicad_prl
+
+# ESPHome: real secrets and build output
+esphome/secrets.yaml
+esphome/.esphome/
+**/__pycache__/

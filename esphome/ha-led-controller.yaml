@@ -1,0 +1,239 @@
+# ha-led-controller.yaml - ESPHome firmware for the HA-LED-Controller on a
+# LOLIN D1 mini V4 (ESP8266). Exists to bring all modules of the KiCad
+# schematic (PCBs/ha-led-controller) into Home Assistant for the breadboard
+# test: BMP280, HTU21D, DHT22 and DS18B20 measurements, HC-SR501 motion,
+# HLK-LD2420 radar presence with tuning entities, a combined "Room Occupied"
+# sensor, and IR receive (codes dumped to the log) plus an idle IR transmitter.
+#
+# Pin map (schematic net -> GPIO):
+#   D0 GPIO16  HC-SR501 OUT            D5 GPIO14  IR receiver OUT
+#   D1 GPIO5   I2C SCL (BMP280, HTU21D) D6 GPIO12  IR transmitter DAT
+#   D2 GPIO4   I2C SDA (BMP280, HTU21D) D7 GPIO13  UART RX <- LD2420 OT1 (TX)
+#   D3 GPIO0   DS18B20 DQ (4.7k R2)     D8 GPIO15  UART TX -> LD2420 RX
+#   D4 GPIO2   DHT22 DATA (4.7k R1)     A0         LD2420 OT2 (presence pin)
+#
+# DHT22 and HTU21D: only one is mounted on the final board. Comment out the
+# block of the unused one (marked "DHT22 block" / "HTU21D block").
+
+substitutions:
+  name: ha-led-controller
+  friendly_name: HA LED Controller
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp8266:
+  board: d1_mini
+
+# UART0 runs on its swapped pins GPIO15/GPIO13 for the LD2420, so serial
+# logging is off. Logs are available over WiFi (Home Assistant / esphome logs).
+logger:
+  baud_rate: 0
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    encryption: {}
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "HA-LED-Controller Fallback"
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+# ---------------------------------------------------------------- buses
+
+i2c:
+  id: i2c_bus
+  sda: GPIO4
+  scl: GPIO5
+  scan: true
+
+one_wire:
+  - platform: gpio
+    id: ds18b20_bus
+    pin: GPIO0
+
+# LD2420 firmware v1.5.3 and newer: 115200 baud, OT1 = TX.
+uart:
+  id: ld2420_uart
+  rx_pin: GPIO13
+  tx_pin: GPIO15
+  baud_rate: 115200
+
+ld2420:
+  uart_id: ld2420_uart
+
+# ---------------------------------------------------------------- IR
+
+# Integrated 38 kHz IR receivers pull their output LOW while a carrier is
+# received, hence inverted. Every decoded code is printed to the log.
+remote_receiver:
+  pin:
+    number: GPIO14
+    inverted: true
+    mode:
+      input: true
+      pullup: true
+  dump: all
+
+remote_transmitter:
+  pin: GPIO12
+  carrier_duty_percent: 50%
+
+# ---------------------------------------------------------------- sensors
+
+sensor:
+  # BMP280, SDO tied to GND -> I2C address 0x76
+  - platform: bmp280_i2c
+    i2c_id: i2c_bus
+    address: 0x76
+    update_interval: 60s
+    temperature:
+      name: "BMP280 Temperature"
+      accuracy_decimals: 1
+    pressure:
+      name: "BMP280 Pressure"
+      accuracy_decimals: 1
+
+  # HTU21D block (I2C address 0x40)
+  - platform: htu21d
+    i2c_id: i2c_bus
+    model: HTU21D
+    update_interval: 60s
+    temperature:
+      name: "HTU21D Temperature"
+      accuracy_decimals: 1
+    humidity:
+      name: "HTU21D Humidity"
+      accuracy_decimals: 1
+  # end HTU21D block
+
+  # DHT22 block (external 4.7k pull-up R1, internal pull-up off)
+  - platform: dht
+    model: DHT22
+    pin:
+      number: GPIO2
+      mode:
+        input: true
+        pullup: false
+    update_interval: 60s
+    temperature:
+      name: "DHT22 Temperature"
+      accuracy_decimals: 1
+    humidity:
+      name: "DHT22 Humidity"
+      accuracy_decimals: 1
+  # end DHT22 block
+
+  - platform: dallas_temp
+    one_wire_id: ds18b20_bus
+    name: "DS18B20 Temperature"
+    resolution: 12
+    update_interval: 60s
+    accuracy_decimals: 1
+
+  - platform: ld2420
+    moving_distance:
+      name: "Radar Moving Distance"
+
+  # LD2420 OT2 presence pin on A0. The D1 mini divider (220k/100k) scales
+  # 0-3.2 V to the 0-1.0 V the ESP8266 ADC reports, hence multiply 3.2.
+  - platform: adc
+    id: radar_ot2_voltage
+    pin: A0
+    internal: true
+    update_interval: 1s
+    filters:
+      - multiply: 3.2
+
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    update_interval: 60s
+
+  - platform: uptime
+    name: "Uptime"
+
+# ---------------------------------------------------------------- presence
+
+binary_sensor:
+  # HC-SR501 drives its output push-pull at 3.3 V; hold time and range are
+  # set with the potentiometers on the module.
+  - platform: gpio
+    id: pir_motion
+    name: "PIR Motion"
+    device_class: motion
+    # GPIO16 has no interrupt on the ESP8266, so the pin is polled.
+    use_interrupt: false
+    pin:
+      number: GPIO16
+      mode:
+        input: true
+
+  - platform: ld2420
+    has_target:
+      id: radar_presence
+      name: "Radar Presence"
+      device_class: occupancy
+
+  # ON while the PIR sees motion or the radar sees a person.
+  - platform: template
+    name: "Room Occupied"
+    device_class: occupancy
+    lambda: |-
+      return id(pir_motion).state || id(radar_presence).state;
+
+  # Cross-check of the radar on the breadboard: OT2 must follow "Radar Presence".
+  - platform: analog_threshold
+    name: "Radar OT2 Pin"
+    sensor_id: radar_ot2_voltage
+    entity_category: diagnostic
+    threshold:
+      upper: 2.0
+      lower: 1.0
+
+  - platform: status
+    name: "Status"
+
+text_sensor:
+  - platform: ld2420
+    fw_version:
+      name: "Radar Firmware"
+
+select:
+  - platform: ld2420
+    operating_mode:
+      name: "Radar Operating Mode"
+
+number:
+  - platform: ld2420
+    presence_timeout:
+      name: "Radar Presence Timeout"
+    min_gate_distance:
+      name: "Radar Min Gate Distance"
+    max_gate_distance:
+      name: "Radar Max Gate Distance"
+    gate_select:
+      name: "Radar Gate Select"
+    still_threshold:
+      name: "Radar Still Threshold"
+    move_threshold:
+      name: "Radar Move Threshold"
+
+button:
+  - platform: ld2420
+    apply_config:
+      name: "Radar Apply Config"
+    revert_config:
+      name: "Radar Revert Config"
+    restart_module:
+      name: "Radar Restart"
+    factory_reset:
+      name: "Radar Factory Reset"
